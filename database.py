@@ -8,7 +8,7 @@ class DatabaseLogger:
         self._init_db()
 
     def _init_db(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with sqlite3.connect(self.db_path, timeout=0.2) as conn:
             cursor = conn.cursor()
             # Networks Table
             cursor.execute('''
@@ -56,7 +56,7 @@ class DatabaseLogger:
 
     def update_network(self, bssid, ssid, channel, vendor, encryption, wps, timestamp):
         enc_str = "/".join(encryption) if type(encryption) is list else str(encryption)
-        with sqlite3.connect(self.db_path, timeout=5) as conn:
+        with sqlite3.connect(self.db_path, timeout=0.2) as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT first_seen FROM networks WHERE bssid = ?', (bssid,))
             row = cursor.fetchone()
@@ -74,7 +74,7 @@ class DatabaseLogger:
             conn.commit()
 
     def update_client(self, mac, vendor, is_randomized, timestamp):
-        with sqlite3.connect(self.db_path, timeout=5) as conn:
+        with sqlite3.connect(self.db_path, timeout=0.2) as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT first_seen FROM clients WHERE mac = ?', (mac,))
             if cursor.fetchone():
@@ -88,14 +88,14 @@ class DatabaseLogger:
 
     def log_probe(self, client_mac, ssid, timestamp):
         if not ssid: return
-        with sqlite3.connect(self.db_path, timeout=5) as conn:
+        with sqlite3.connect(self.db_path, timeout=0.2) as conn:
             cursor = conn.cursor()
             cursor.execute('INSERT OR IGNORE INTO probes (client_mac, ssid, timestamp) VALUES (?, ?, ?)', 
                            (client_mac, ssid, timestamp))
             conn.commit()
 
     def log_security_event(self, event_type, details, timestamp):
-        with sqlite3.connect(self.db_path, timeout=5) as conn:
+        with sqlite3.connect(self.db_path, timeout=0.2) as conn:
             cursor = conn.cursor()
             cursor.execute('INSERT INTO security_events (timestamp, event_type, details) VALUES (?, ?, ?)',
                            (timestamp, event_type, details))
