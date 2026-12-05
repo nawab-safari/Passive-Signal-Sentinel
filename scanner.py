@@ -1,150 +1,125 @@
-import time
+"""Passive beacon/probe-response observation; no packet transmission."""
 import subprocess
+import time
 from state import state
-from utils import resolve_oui, is_mac_randomized
+from utils import resolve_oui
 
 try:
-    from scapy.all import sniff, Dot11Beacon, Dot11ProbeResp, Dot11ProbeReq, Dot11, Dot11Deauth, Dot11Auth, Dot11AssoReq, Dot11Elt, EAPOL
+    from scapy.all import Dot11, Dot11Beacon, Dot11ProbeResp, Dot11Elt
 except ImportError:
-    pass
+    Dot11 = Dot11Beacon = Dot11ProbeResp = Dot11Elt = None
 
-def channel_hopper(interface, channels):
-    while True:
-        for channel in channels:
+
+def validate_monitor_mode(interface):
+    try:
+        result = subprocess.run(['iw', 'dev', interface, 'info'], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f'Cannot inspect interface {interface}: {exc}') from exc
+    if result.returncode:
+        raise RuntimeError(f'Cannot inspect interface {interface}: {result.stderr.strip() or "iw failed"}')
+    if not any(line.strip() == 'type monitor' for line in result.stdout.splitlines()):
+        raise RuntimeError(f'Interface {interface} is not in monitor mode. Configure an authorized local monitor interface first.')
+
+
+def set_channel(interface, channel):
+    try:
+        result = subprocess.run(['iw', 'dev', interface, 'set', 'channel', str(channel)],
+                                capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f'Cannot set channel {channel} on {interface}: {exc}') from exc
+    if result.returncode:
+        raise RuntimeError(f'Cannot set channel {channel} on {interface}: {result.stderr.strip() or "unsupported channel or insufficient permissions"}')
+
+
+def channel_hopper(interface, channels, stop):
+    for_loop = iter(channels)
+    # The first channel was verified before capture starts.
+    next(for_loop, None)
+    remaining = list(for_loop) + channels[:1]
+    while not stop.wait(1):
+        for channel in remaining:
+            if stop.is_set():
+                return
             try:
-                subprocess.run(["iw", "dev", interface, "set", "channel", str(channel)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                time.sleep(1)
-            except:
-                time.sleep(1)
+                set_channel(interface, channel)
+            except RuntimeError as exc:
+                state.report_error(str(exc))
+                stop.set()
+                return
+            if stop.wait(1):
+                return
 
-def threat_decay_loop():
-    while True:
-        time.sleep(5)
-        state.decay_threat_score()
 
-def packet_handler(pkt):
-    now = time.time()
-    
-    with state.lock:
-        if state.pcap_writer: 
-            state.pcap_writer.write(pkt)
+def _ssid(pkt):
+    """Read only an SSID information element, not an arbitrary .info field."""
+    elt = pkt.getlayer(Dot11Elt)
+    while isinstance(elt, Dot11Elt):
+        if elt.ID == 0:
+            raw = bytes(elt.info or b'')
+            return None if not raw or not raw.strip(b'\x00') else raw.decode('utf-8', errors='replace')
+        elt = elt.payload
+    return None
 
-    if pkt.type == 2: # Data frame
-        with state.lock:
-            for m in (getattr(pkt, 'addr1', None), getattr(pkt, 'addr2', None), getattr(pkt, 'addr3', None)):
-                if m and m in state.discovered_aps:
-                    state.discovered_aps[m]["data_frames"] += 1
-                    state.discovered_aps[m]["last_seen"] = now
 
-    if pkt.haslayer(Dot11Auth): state.log_alert("AUTH ATTEMPT", f"{pkt.addr2} -> {pkt.addr1}")
-    elif pkt.haslayer(Dot11AssoReq): state.log_alert("ASSOC REQUEST", f"{pkt.addr2} -> {pkt.addr1}")
-    elif pkt.haslayer(Dot11Deauth): state.log_alert("DEAUTH DETECTED", f"{pkt.addr2} -> {pkt.addr1}")
-    elif pkt.haslayer(EAPOL): state.log_alert("WPA HANDSHAKE (EAPOL)", f"Captured for {pkt.addr2}")
-    
-    if pkt.type == 0 and pkt.subtype == 10:
-        state.log_alert("DISASSOCIATION", f"Kick: {pkt.addr2} -> {pkt.addr1}")
+def packet_handler(pkt, allowed_bssids=None):
+    if Dot11 is None or not pkt.haslayer(Dot11):
+        return
+    try:
+        # Discard all other BSSIDs before extracting or retaining observation data.
+        bssid = pkt[Dot11].addr2
+        if allowed_bssids is not None and (not bssid or bssid.lower() not in allowed_bssids):
+            return
+        now = time.time()
+        if pkt.haslayer(Dot11Beacon):
+            handle_beacon(pkt, now)
+        elif pkt.haslayer(Dot11ProbeResp):
+            handle_probe_resp(pkt, now)
+    except Exception as exc:
+        state.report_error(f'Could not parse a packet: {exc}')
 
-    if pkt.haslayer(Dot11Beacon):
-        handle_beacon(pkt, now)
-    elif pkt.haslayer(Dot11ProbeResp):
-        handle_probe_resp(pkt, now)
-    elif pkt.haslayer(Dot11ProbeReq) or pkt.haslayer(Dot11):
-        handle_client_traffic(pkt, now)
 
 def handle_beacon(pkt, now):
-    bssid = pkt.addr2
-    if not getattr(pkt, 'info', None): return
-    ssid = pkt.info.decode(errors='ignore')
-    
-    with state.lock:
-        state.beacon_flood_tracker.append(now)
-        while state.beacon_flood_tracker and state.beacon_flood_tracker[0] < now - 5:
-            state.beacon_flood_tracker.pop(0)
-        # Anomaly threshold: 300 beacons in 5 sec
-        if len(state.beacon_flood_tracker) > 300 and len(state.beacon_flood_tracker) % 100 == 0:
-            state.log_alert("BEACON FLOOD", "High volume AP spam/MDK4 detected!")
-
+    bssid = pkt[Dot11].addr2
+    if not bssid:
+        return
+    ssid = _ssid(pkt)
     try:
         stats = pkt[Dot11Beacon].network_stats()
-        channel = stats.get('channel', '?')
-        crypto = list(stats.get('crypto', set())) or ['OPN']
-    except:
-        channel, crypto = '?', ['OPN']
-    
+        channel = stats.get('channel')
+        crypto = sorted(stats.get('crypto', set())) or ['Unknown']
+    except Exception:
+        channel, crypto = None, ['Unknown']
     wps = False
-    try:
-        p = pkt[Dot11Elt]
-        while isinstance(p, Dot11Elt):
-            if p.ID == 221 and p.info.startswith(b'\x00P\xf2\x04'):
-                wps = True
-            p = p.payload
-    except: pass
-        
-    rssi = pkt.dBm_AntSignal if hasattr(pkt, 'dBm_AntSignal') else -100
-    
+    elt = pkt.getlayer(Dot11Elt)
+    while isinstance(elt, Dot11Elt):
+        if elt.ID == 221 and bytes(elt.info or b'').startswith(b'\x00P\xf2\x04'):
+            wps = True
+        elt = elt.payload
+    rssi = getattr(pkt, 'dBm_AntSignal', None)
     with state.lock:
-        is_hidden = False
-        if not ssid or ssid == "\x00" * len(ssid):
-            is_hidden = True
-            ssid = state.hidden_ssids.get(bssid, "[HIDDEN]")
+        old = state.discovered_aps.get(bssid)
+        known_ssid = ssid or state.hidden_ssids.get(bssid) or (old and old['ssid']) or '[hidden]'
+        history = list(old['rssi']) if old else []
+        if isinstance(rssi, (int, float)):
+            history = (history + [rssi])[-20:]
+        ap = {'ssid': known_ssid, 'mac': bssid, 'rssi': history, 'channel': channel,
+              'hidden': ssid is None, 'last_seen': now, 'crypto': crypto, 'wps': wps,
+              'vendor': resolve_oui(bssid)}
+        state.discovered_aps[bssid] = ap
+    state.enqueue('update_network', bssid, known_ssid, channel, ap['vendor'], crypto, wps, now)
 
-        if ssid and not is_hidden and ssid != "[HIDDEN]":
-            state.ssid_bssid_map[ssid].add(bssid)
-            if len(state.ssid_bssid_map[ssid]) > 2 and now - state.last_evil_alert > 15:
-                # Same SSID on >2 MACs might mean Enterprise or Evil Twin. We flag as anomaly.
-                state.log_alert("ROGUE AP", f"Multiple origins for '{ssid}'")
-                state.last_evil_alert = now
-
-        if bssid not in state.discovered_aps:
-            state.discovered_aps[bssid] = {
-                "ssid": ssid, "mac": bssid, "rssi": [rssi], "channel": channel, 
-                "hidden": is_hidden, "last_seen": now, "clients": set(), 
-                "beacon_count": 1, "crypto": crypto, "wps": wps,
-                "data_frames": 0, "vendor": resolve_oui(bssid)
-            }
-        else:
-            state.discovered_aps[bssid]["rssi"].append(rssi)
-            if len(state.discovered_aps[bssid]["rssi"]) > 20:
-                state.discovered_aps[bssid]["rssi"].pop(0)
-            
-            state.discovered_aps[bssid].update({"last_seen": now, "crypto": crypto, "wps": wps})
-            state.discovered_aps[bssid]["beacon_count"] += 1
-            if ssid and ssid != "[HIDDEN]":
-                state.discovered_aps[bssid]["ssid"] = ssid
-                state.discovered_aps[bssid]["hidden"] = False
-                
-        # Fire to DB in background (lightly throttled by the db wrapper's commit)
-        state.db.update_network(bssid, ssid, channel, resolve_oui(bssid), crypto, wps, now)
 
 def handle_probe_resp(pkt, now):
-    bssid, ssid = pkt.addr2, getattr(pkt, 'info', b'').decode(errors='ignore')
-    if ssid and bssid:
-        with state.lock:
-            state.hidden_ssids[bssid] = ssid
-            if bssid in state.discovered_aps:
-                state.discovered_aps[bssid].update({"ssid": ssid, "hidden": False})
-
-def handle_client_traffic(pkt, now):
-    client_mac, ap_mac = pkt.addr2, pkt.addr1
-    if client_mac and client_mac != "ff:ff:ff:ff:ff:ff" and not pkt.haslayer(Dot11Beacon):
-        rssi = pkt.dBm_AntSignal if hasattr(pkt, 'dBm_AntSignal') else -100
-        
-        req_ssid = getattr(pkt, 'info', b'').decode(errors='ignore') if pkt.haslayer(Dot11ProbeReq) else ""
-
-        with state.lock:
-            if client_mac in state.clients_tracked:
-                state.clients_tracked[client_mac]["rssi"].append(rssi)
-                if len(state.clients_tracked[client_mac]["rssi"]) > 20: 
-                    state.clients_tracked[client_mac]["rssi"].pop(0)
-
-                state.clients_tracked[client_mac]["last_seen"] = now
-                if req_ssid: 
-                    state.clients_tracked[client_mac]["probes"].add(req_ssid)
-                    state.db.log_probe(client_mac, req_ssid, now)
-
-            if ap_mac in state.discovered_aps and client_mac: 
-                state.discovered_aps[ap_mac]["clients"].add(client_mac)
-                
-            # Log client base tracking into DB (throttle slightly if needed, but sqlite handles it ok with minimal load)
-            if client_mac in state.clients_tracked:
-                state.db.update_client(client_mac, resolve_oui(client_mac), is_mac_randomized(client_mac), now)
+    bssid = pkt[Dot11].addr2
+    ssid = _ssid(pkt)
+    if not bssid or not ssid:
+        return
+    with state.lock:
+        # Only associate a response with an AP already observed via beacon.
+        ap = state.discovered_aps.get(bssid)
+        if not ap:
+            return
+        state.hidden_ssids[bssid] = ssid
+        ap['ssid'] = ssid
+        values = (bssid, ssid, ap['channel'], ap['vendor'], list(ap['crypto']), ap['wps'], now)
+    state.enqueue('update_network', *values)

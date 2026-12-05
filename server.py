@@ -22,14 +22,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         </head>
         <body>
             <div class="container">
-                <h1>🛡️ HomeSync Wi-Fi Sentinel</h1>
-                <p>This project has been converted strictly to a <b>Python Terminal UI (TUI)</b> application as requested.</p>
+                <h1>HomeSync Passive Wi-Fi Monitor</h1>
+                <p>This is an informational placeholder. The passive monitor runs in a terminal, not in this web page.</p>
                 <div style="text-align: left; background: #000; padding: 20px; border-radius: 8px; margin: 20px 0;">
-                    <span style="color: #ff7b72;">[INFO]</span> The frontend preview is disabled because this is a pure terminal application.<br><br>
-                    To run the visually beautiful terminal dashboard, copy the code to your local machine and execute:
+                    <span style="color: #ff7b72;">[INFO]</span> No monitoring is performed by this web server.<br><br>
+                    To try the simulated terminal dashboard without a Wi-Fi adapter:
                 </div>
-                <code>pip install -r requirements.txt<br><br>sudo python3 main.py -h</code>
-                <p><br>Note: For actual packet sniffing, you must run it locally with a monitor-mode compatible Wi-Fi adapter (e.g., wlan0mon).</p>
+                <code>python3 -m pip install -r requirements.txt<br><br>python3 main.py --demo-mode</code>
+                <p><br>Live monitoring requires an authorized local monitor-mode adapter and an explicit BSSID allowlist. See the README for requirements and privacy information.</p>
             </div>
         </body>
         </html>
