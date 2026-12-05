@@ -85,3 +85,39 @@ def test_malformed_security_is_unknown_and_processing_continues(app, packet_fact
     assert ap['crypto'] == ['Unknown'] and ap['channel'] is None
     scanner.packet_handler(packet_factory())
     assert len(app.discovered_aps) == 1
+
+
+def test_new_visible_ssid_not_replaced_by_stale_hidden_cache(app, packet_factory):
+    bssid = '02:00:00:00:00:01'
+    scanner.packet_handler(packet_factory(ssid=b''))
+    scanner.packet_handler(packet_factory(ssid=b'OLD_SYNTHETIC', response=True))
+    scanner.packet_handler(packet_factory(ssid=b'NEW_SYNTHETIC'))
+    scanner.packet_handler(packet_factory(ssid=b''))
+    assert app.discovered_aps[bssid]['ssid'] == 'NEW_SYNTHETIC'
+    assert app.discovered_aps[bssid]['hidden']
+
+
+def test_missing_ssid_element_does_not_create_or_update_ap(app, packet_factory):
+    from scapy.all import Dot11Beacon, Dot11ProbeResp
+    bssid = '02:00:00:00:00:01'
+    def missing_ssid(body, subtype):
+        return (RadioTap() / Dot11(type=0, subtype=subtype, addr2=bssid, addr3=bssid) /
+                body / Dot11Elt(ID='DSset', info=b'\x01'))
+    scanner.packet_handler(missing_ssid(Dot11Beacon(), 8))
+    assert not app.discovered_aps
+    scanner.packet_handler(packet_factory())
+    original = dict(app.discovered_aps[bssid])
+    scanner.packet_handler(missing_ssid(Dot11Beacon(), 8))
+    scanner.packet_handler(missing_ssid(Dot11ProbeResp(), 5))
+    assert app.discovered_aps[bssid] == original
+    assert not app.errors
+
+
+def test_probe_response_updates_last_seen_and_persistence(app, packet_factory, monkeypatch):
+    queued = []
+    monkeypatch.setattr(app, 'enqueue', lambda *args: queued.append(args))
+    scanner.handle_beacon(packet_factory(), 10)
+    scanner.handle_probe_resp(packet_factory(ssid=b'NEW_SYNTHETIC', response=True), 20)
+    ap = app.discovered_aps['02:00:00:00:00:01']
+    assert ap['ssid'] == 'NEW_SYNTHETIC' and ap['last_seen'] == 20
+    assert queued[-1][-1] == 20

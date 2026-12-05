@@ -250,3 +250,90 @@ def test_worker_start_failure_stops_already_started_capture(app, monkeypatch, ca
     assert main.main(['-i', 'radio0', '--bssid', '02:00:00:00:00:01']) == 1
     assert captures and not captures[0].is_alive()
     assert 'synthetic thread failure' in capsys.readouterr().err
+
+
+def test_database_worker_start_failure_reported_without_traceback(app, tmp_path, monkeypatch):
+    original = threading.Thread.start
+    def fail_database(thread):
+        if thread.name == 'database':
+            raise RuntimeError('synthetic start failure')
+        return original(thread)
+    monkeypatch.setattr(threading.Thread, 'start', fail_database)
+    app.start_database(str(tmp_path / 'db.sqlite'))
+    assert app._worker is None and app.database_failed
+    assert any('synthetic start failure' in message for message in app.errors)
+    app.stop_database()
+
+
+def test_queue_overflow_sets_failure(app):
+    import queue
+    app._queue = queue.Queue(maxsize=1)
+    app._worker = object()
+    app.enqueue('update_network', 'first')
+    app.enqueue('update_network', 'second')
+    assert app.database_failed
+    assert any('queue full' in message for message in app.errors)
+    app._worker = None
+
+
+def test_database_failure_produces_nonzero_exit(app, tmp_path, monkeypatch, capsys):
+    import rich.live
+    import scapy.all
+    import ui
+    monkeypatch.setattr(main.sys, 'platform', 'linux')
+    monkeypatch.setattr(main.Path, 'exists', lambda self: True)
+    monkeypatch.setattr(main.shutil, 'which', lambda name: '/mock/iw')
+    monkeypatch.setattr(scanner, 'validate_monitor_mode', lambda interface: None)
+    monkeypatch.setattr(scanner, 'set_channel', lambda interface, channel: None)
+    monkeypatch.setattr(scapy.all, 'sniff', lambda **kwargs: threading.Event().wait(.01))
+    monkeypatch.setattr(ui, 'generate_ui', lambda *args: 'display')
+    original_start = threading.Thread.start
+    def fail_database(thread):
+        if thread.name == 'database':
+            raise RuntimeError('synthetic start failure')
+        return original_start(thread)
+    monkeypatch.setattr(threading.Thread, 'start', fail_database)
+    class InterruptLive:
+        def __init__(self, *args, **kwargs): pass
+        def __enter__(self): raise KeyboardInterrupt
+        def __exit__(self, *args): pass
+    monkeypatch.setattr(rich.live, 'Live', InterruptLive)
+    result = main.main(['-i', 'radio0', '--bssid', '02:00:00:00:00:01', '--channel', '1', '--database', str(tmp_path / 'db.sqlite')])
+    assert result == 1
+    captured = capsys.readouterr()
+    assert 'synthetic start failure' in captured.err and 'Traceback' not in captured.err
+
+
+def test_failed_database_write_results_in_nonzero_exit(app, tmp_path, packet_factory, monkeypatch, capsys):
+    import database
+    import rich.live
+    import scapy.all
+    import ui
+    monkeypatch.setattr(main.sys, 'platform', 'linux')
+    monkeypatch.setattr(main.Path, 'exists', lambda self: True)
+    monkeypatch.setattr(main.shutil, 'which', lambda name: '/mock/iw')
+    monkeypatch.setattr(scanner, 'validate_monitor_mode', lambda interface: None)
+    monkeypatch.setattr(scanner, 'set_channel', lambda interface, channel: None)
+    monkeypatch.setattr(ui, 'generate_ui', lambda *args: 'display')
+    reported = threading.Event()
+    original_report = app.report_database_error
+    def report(message):
+        original_report(message)
+        reported.set()
+    monkeypatch.setattr(app, 'report_database_error', report)
+    def fail_write(*args):
+        raise OSError('synthetic database failure')
+    monkeypatch.setattr(database.DatabaseLogger, 'update_network', fail_write)
+    def fake_sniff(*, prn, **kwargs):
+        prn(packet_factory())
+        reported.wait(1)
+    monkeypatch.setattr(scapy.all, 'sniff', fake_sniff)
+    class InterruptLive:
+        def __init__(self, *args, **kwargs): pass
+        def __enter__(self):
+            assert reported.wait(2)
+            raise KeyboardInterrupt
+        def __exit__(self, *args): pass
+    monkeypatch.setattr(rich.live, 'Live', InterruptLive)
+    assert main.main(['-i', 'radio0', '--bssid', '02:00:00:00:00:01', '--channel', '1', '--database', str(tmp_path / 'db.sqlite')]) == 1
+    assert 'synthetic database failure' in capsys.readouterr().err

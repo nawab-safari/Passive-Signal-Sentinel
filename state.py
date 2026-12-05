@@ -17,6 +17,7 @@ class AppState:
         self.security_alerts = []
         self.mode = 'LIVE'
         self.errors = []
+        self.database_failed = False
         self._queue = queue.Queue(maxsize=1000)
         self._worker = None
         self._stopping = threading.Event()
@@ -26,6 +27,11 @@ class AppState:
         with self.lock:
             self.errors.append(str(message))
             self.errors = self.errors[-10:]
+
+    def report_database_error(self, message):
+        with self.lock:
+            self.database_failed = True
+        self.report_error(message)
 
     def log_alert(self, alert_type, message, db_write=True):
         timestamp = datetime.now().timestamp()
@@ -41,12 +47,12 @@ class AppState:
         try:
             self._queue.put_nowait((method, args))
         except queue.Full:
-            self.report_error('Database queue full; observations dropped.')
+            self.report_database_error('Database queue full; observations dropped.')
 
     def start_database(self, path='homesync.db'):
         from database import DatabaseLogger
         if self._worker and self._worker.is_alive():
-            self.report_error('Database worker is already running; cannot start another session.')
+            self.report_database_error('Database worker is already running; cannot start another session.')
             return
         self._queue = queue.Queue(maxsize=1000)
         self._stopping.clear()
@@ -55,7 +61,7 @@ class AppState:
         try:
             db = DatabaseLogger(path)
         except Exception as exc:
-            self.report_error(f'Database unavailable; persistence disabled: {exc}')
+            self.report_database_error(f'Database unavailable; persistence disabled: {exc}')
             return
         def run():
             while True:
@@ -68,11 +74,15 @@ class AppState:
                 try:
                     getattr(db, method)(*args)
                 except Exception as exc:
-                    self.report_error(f'Database write failed: {exc}')
+                    self.report_database_error(f'Database write failed: {exc}')
                 finally:
                     self._queue.task_done()
         self._worker = threading.Thread(target=run, name='database', daemon=True)
-        self._worker.start()
+        try:
+            self._worker.start()
+        except RuntimeError as exc:
+            self._worker = None
+            self.report_database_error(f'Database worker could not start; persistence disabled: {exc}')
 
     def stop_database(self):
         self._shutdown_deadline = time.monotonic() + 2
@@ -80,9 +90,9 @@ class AppState:
         if self._worker:
             self._worker.join(timeout=3)
             if not self._queue.empty():
-                self.report_error('Database stopped with queued observations not saved.')
+                self.report_database_error('Database stopped with queued observations not saved.')
             if self._worker.is_alive():
-                self.report_error('Database worker did not stop; queued observations may be lost.')
+                self.report_database_error('Database worker did not stop; queued observations may be lost.')
 
 
 state = AppState()

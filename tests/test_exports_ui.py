@@ -85,3 +85,26 @@ def test_main_reports_export_failure(app, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(main, 'export_results', fail_export)
     assert main.main(['--demo-mode', '--export', str(tmp_path / 'denied.json')]) == 1
     assert 'Export failed: synthetic permission failure' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('ssid', ['=1+1', '+1', '-1', '@SUM(1)', '\ttext', '\rtext', '\ntext', '  =1+1'])
+def test_csv_neutralizes_formula_like_ssids_but_json_preserves(app, tmp_path, ssid):
+    app.mode = 'SIMULATION'
+    main.mock_data()
+    app.discovered_aps['02:00:00:00:00:01']['ssid'] = ssid
+    csv_path = tmp_path / 'out.csv'
+    json_path = tmp_path / 'out.json'
+    main.export_results(str(csv_path))
+    main.export_results(str(json_path))
+    with csv_path.open(newline='', encoding='utf-8') as f:
+        assert next(csv.DictReader(f))['ssid'] == "'" + ssid
+    assert json.loads(json_path.read_text())['observations'][0]['ssid'] == ssid
+
+
+def test_csv_preserves_normal_ssid(app, tmp_path):
+    app.mode = 'SIMULATION'
+    main.mock_data()
+    path = tmp_path / 'out.csv'
+    main.export_results(str(path))
+    with path.open(newline='', encoding='utf-8') as f:
+        assert next(csv.DictReader(f))['ssid'] == 'SIMULATED_NETWORK'
