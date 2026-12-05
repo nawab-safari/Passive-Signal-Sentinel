@@ -85,6 +85,13 @@ def mock_data():
             'crypto': ['simulated'], 'wps': False, 'vendor': 'Unknown'}
 
 
+def csv_safe_text(value):
+    """Mitigate spreadsheet formulas in untrusted text; JSON keeps the original."""
+    if value and (value[0] in '\t\r\n' or value.lstrip().startswith(('=', '+', '-', '@'))):
+        return "'" + value
+    return value
+
+
 def export_results(filepath):
     with state.lock:
         mode = state.mode
@@ -98,7 +105,8 @@ def export_results(filepath):
             fields = ['mode', 'ssid', 'bssid', 'advertised_channel', 'rssi_dbm', 'advertised_security', 'wps_observed', 'hidden_beacon']
             writer = csv.DictWriter(f, fieldnames=fields)
             writer.writeheader()
-            writer.writerows(data or [{'mode': mode}])
+            safe_data = [dict(row, ssid=csv_safe_text(row['ssid'])) for row in data]
+            writer.writerows(safe_data or [{'mode': mode}])
         else:
             json.dump({'mode': mode, 'observations': data}, f, indent=2)
 
@@ -114,6 +122,7 @@ def main(argv=None):
         print(f'Missing dependency ({exc.name}). Install with: python3 -m pip install -r requirements.txt', file=sys.stderr)
         return 2
     stop = threading.Event()
+    worker_failed = threading.Event()
     workers = []
     # A programmatic second invocation must not relabel old demo observations as live.
     with state.lock:
@@ -121,6 +130,7 @@ def main(argv=None):
         state.hidden_ssids.clear()
         state.security_alerts.clear()
         state.errors.clear()
+        state.database_failed = False
         state.mode = 'SIMULATION' if args.demo_mode else 'LIVE CAPTURE'
     channels = [args.channel] if args.channel is not None else (CHANNELS_2G if args.band == '2.4G' else CHANNELS_5G if args.band == '5G' else DEFAULT_CHANNELS)
     if args.demo_mode:
@@ -142,22 +152,23 @@ def main(argv=None):
         except RuntimeError as exc:
             print(exc, file=sys.stderr)
             return 2
-        if args.database:
-            state.start_database(args.database)
         allowed_bssids = frozenset(args.bssid)
         def capture():
             try:
                 while not stop.is_set():
                     sniff(iface=args.interface, prn=lambda packet: packet_handler(packet, allowed_bssids), store=False, timeout=1)
             except Exception as exc:
+                worker_failed.set()
                 state.report_error(f'Capture failed on {args.interface}: {exc}. Check monitor mode and permissions.')
                 stop.set()
         workers = [threading.Thread(target=capture, name='capture', daemon=True)]
         if args.channel is None:
-            workers.append(threading.Thread(target=channel_hopper, args=(args.interface, channels, stop), name='channel hopper', daemon=True))
+            workers.append(threading.Thread(target=channel_hopper, args=(args.interface, channels, stop, worker_failed), name='channel hopper', daemon=True))
     failed = False
     started_workers = []
     try:
+        if args.database:
+            state.start_database(args.database)
         for worker in workers:
             worker.start()
             started_workers.append(worker)
@@ -187,6 +198,7 @@ def main(argv=None):
                 failed = True
         with state.lock:
             errors = list(state.errors)
+            failed = failed or state.database_failed or worker_failed.is_set()
         for error in errors:
             print(error, file=sys.stderr)
     return 1 if failed else 0
